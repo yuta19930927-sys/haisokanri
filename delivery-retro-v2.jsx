@@ -21960,8 +21960,20 @@ const saveDataToSupabase = async (nextData, prevData, tenantId, expectedUpdatedA
             return { id: row.id, payload: row, tenant_id: tenantId };
           });
 
-    if (currentRows.length > 0) {
-      const upsertRows = dedupeById(currentRows);
+    // 【改修・同時編集対応】以前は、変更の有無に関係なく、全テーブルの全行を
+    // 毎回送り直していた。そのため、何も変えていない画面でも保存のたびに
+    // 「最終更新時刻」が進み、別の画面（ブラウザで開いたままのハコマネや、
+    // Claude・AI社員による編集）が必ず「競合」で弾かれる原因になっていた。
+    // 前回保存した内容（prevData）と比べて、実際に変わった行だけを送る。
+    const prevPayloadById = new Map(previousRows.map((row) => [row.id, JSON.stringify(row.payload)]));
+    const changedRows = currentRows.filter((row) => {
+      if (!row?.id) return false;
+      const before = prevPayloadById.get(row.id);
+      return before === undefined || before !== JSON.stringify(row.payload);
+    });
+
+    if (changedRows.length > 0) {
+      const upsertRows = dedupeById(changedRows);
       if (upsertRows.length > 0) {
         // RPC側（quality_recordsの特別扱い）と対応させるため、
         // driverid/date を含む行はそのまま渡す（RPC側で列に振り分ける）。
@@ -22045,6 +22057,78 @@ const cloneData = (value) => {
     return structuredClone(value);
   }
   return JSON.parse(JSON.stringify(value));
+};
+
+/**
+ * 【改修・同時編集対応】保存が「競合」で弾かれたときに、この画面で行った変更を
+ * 捨てずに、サーバーの最新データの上へ載せ直す（リベース）。
+ *
+ *   base   … この画面が最後に保存（または読み込み）した時点の内容
+ *   local  … この画面の今の内容（base からの差分＝自分の変更）
+ *   remote … サーバーの最新の内容（base からの差分＝他の場所での変更）
+ *
+ * 行（id）ごとに判定する：
+ *   ・自分だけが変えた行 → 自分の内容を採用
+ *   ・他の場所だけが変えた行 → サーバーの内容を採用
+ *   ・同じ行を両方が変えた → サーバーの内容を残す（他人の変更を消さない）
+ *   ・自分が消した行 → 他の場所で変更されていなければ消す
+ * 別々の行の編集（例：ブラウザで受注を入力中に、Claudeが車両を追加）は
+ * どちらも失われずに保存される。
+ */
+const rebaseLocalChangesOnRemote = (base, local, remote, skipKeys = []) => {
+  // TABLE_CONFIG に無い項目（銀行明細など、別の仕組みで保存されるもの）は
+  // この画面の内容をそのまま残す。
+  const merged = { ...local };
+  const conflicts = [];
+  const keyOf = (row) => (row && row.id != null ? String(row.id) : null);
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+  TABLE_CONFIG.forEach(({ key, single, readOnly }) => {
+    if (readOnly) { if (remote[key] !== undefined) merged[key] = remote[key]; return; }
+    if (skipKeys.includes(key)) { merged[key] = local[key]; return; }
+    if (single) {
+      const localChanged = !same(local[key], base[key]);
+      const remoteChanged = !same(remote[key], base[key]);
+      if (localChanged && !remoteChanged) merged[key] = local[key];
+      else {
+        merged[key] = remote[key];
+        if (localChanged && remoteChanged && !same(local[key], remote[key])) conflicts.push(key);
+      }
+      return;
+    }
+    const baseRows = Array.isArray(base[key]) ? base[key] : [];
+    const localRows = Array.isArray(local[key]) ? local[key] : [];
+    const remoteRows = Array.isArray(remote[key]) ? remote[key] : [];
+    const baseMap = new Map(baseRows.map((r) => [keyOf(r), r]));
+    const localMap = new Map(localRows.map((r) => [keyOf(r), r]));
+    const resultMap = new Map(remoteRows.map((r) => [keyOf(r), r]));
+
+    localRows.forEach((row) => {
+      const id = keyOf(row);
+      if (id == null) return;
+      const before = baseMap.get(id);
+      if (before !== undefined && same(row, before)) return; // 自分は変えていない
+      const theirs = resultMap.get(id);
+      const theirsChanged = before !== undefined && theirs !== undefined && !same(theirs, before);
+      if (theirsChanged && !same(theirs, row)) { conflicts.push(`${key}:${id}`); return; }
+      // 請求書は保存先の行ID（_dbId）をサーバー側の値に合わせる（重複行を作らない）
+      const next = (key === "invoices" && theirs?._dbId && !row._dbId) ? { ...row, _dbId: theirs._dbId } : row;
+      resultMap.set(id, next);
+    });
+
+    baseRows.forEach((row) => {
+      const id = keyOf(row);
+      if (id == null || localMap.has(id)) return; // 自分は消していない
+      const theirs = resultMap.get(id);
+      if (theirs === undefined) return;
+      if (same(theirs, row)) resultMap.delete(id);
+      else conflicts.push(`${key}:${id}`);
+    });
+
+    merged[key] = [...resultMap.values()];
+  });
+
+  return { merged, conflicts };
 };
 
 const MenuBtn = ({ icon, label, onClick, active, badge, alertMessages = [] }) => {
@@ -22318,6 +22402,46 @@ export function DeliveryManagementApp({ onLogout, authRole, authEmail, isMobile:
       // 再取得自体に失敗した場合は、次回の保存サイクルで、通常の
       // エラーバナー（通信エラー用）が出るため、ここでは静かに諦める。
       console.warn("競合検知後の、静かな再読み込みに失敗しました:", e);
+    }
+  };
+  // 【改修・同時編集対応】保存が競合で弾かれたとき、以前は自分の変更を捨てて
+  // サーバーの内容で置き換えていた（＝ブラウザでハコマネを開いたままだと、
+  // Claude や別の画面で入力した内容が保存されず消える）。
+  // 今は、サーバーの最新データを取り直し、その上に「この画面で変えた行」だけを
+  // 載せ直してから、もう一度保存する。同じ行を両方が変えた場合だけは
+  // サーバー側（先に保存された方）を残し、他人の変更を消さない。
+  const rebaseAfterConflict = async () => {
+    if (conflictLoopStoppedRef.current) return;
+    const now = Date.now();
+    conflictRefreshTimestampsRef.current = conflictRefreshTimestampsRef.current.filter(t => now - t < 15000);
+    conflictRefreshTimestampsRef.current.push(now);
+    if (conflictRefreshTimestampsRef.current.length > 4) {
+      conflictLoopStoppedRef.current = true;
+      setSaveErrorBanner("他の画面での更新が続いているため、自動の保存を一時停止しました。画面を再読み込みしてください。");
+      return;
+    }
+    try {
+      const [remoteData, syncUpdatedAt] = await Promise.all([
+        fetchDataFromSupabase(tenantId, userRole),
+        fetchTenantSyncState(tenantId),
+      ]);
+      const { __failedTableKeys, ...remoteDataClean } = remoteData;
+      failedTableKeysRef.current = __failedTableKeys || [];
+      const base = previousDataRef.current;
+      const local = latestDataRef.current;
+      const { merged, conflicts } = rebaseLocalChangesOnRemote(base, local, remoteDataClean, failedTableKeysRef.current);
+      if (conflicts.length > 0) {
+        console.warn("同じ項目が別の画面でも変更されていたため、先に保存された内容を残しました:", conflicts);
+      }
+      // 基準をサーバーの最新に更新してから、合成した内容を反映する。
+      // これで次の保存サイクルは「この画面で変えた行」だけを、最新の時刻を基準に送る。
+      previousDataRef.current = cloneData({ ...local, ...remoteDataClean });
+      lastKnownUpdatedAtRef.current = syncUpdatedAt;
+      latestDataRef.current = merged;
+      setData(merged);
+    } catch (e) {
+      console.warn("競合後の取り直しに失敗しました:", e);
+      setSaveErrorBanner("データの保存に失敗しています。画面を再読み込みしてください。");
     }
   };
   // 【重要・不具合修正】読み込みに失敗したテーブルがあった場合、そのテーブル名を
@@ -22699,7 +22823,7 @@ export function DeliveryManagementApp({ onLogout, authRole, authEmail, isMobile:
           // 促していたが、頻繁に出て煩わしいという要望のため、
           // 代わりに、最新の内容を裏側で静かに取り込む。
           if (saveGenerationRef.current === gen) {
-            silentlyRefreshFromServer();
+            rebaseAfterConflict();
           }
         } else {
           setSaveErrorBanner(
@@ -22741,8 +22865,8 @@ export function DeliveryManagementApp({ onLogout, authRole, authEmail, isMobile:
                   if (saveGenerationRef.current === gen) {
                     if (retryError?.isConflict) {
                       // 再試行の時点で競合が判明した場合も同様に、
-                      // 古い内容の再送はせず、最新の内容を静かに取り込む。
-                      silentlyRefreshFromServer();
+                      // 自分の変更を、最新の内容の上に載せ直して保存し直す。
+                      rebaseAfterConflict();
                     } else {
                       setSaveErrorBanner(
                         "データの保存に失敗しています。通信状態をご確認のうえ、画面を閉じずに何か操作を行ってください（保存を再試行します）。"
@@ -22850,6 +22974,41 @@ export function DeliveryManagementApp({ onLogout, authRole, authEmail, isMobile:
     return () => {
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
+  }, [isLoaded, tenantId]);
+
+  // 【改修・同時編集対応】ブラウザでハコマネを開いたままでも、Claude・AI社員・
+  // 別の画面で保存された内容が自動で表示されるようにする。
+  // 30秒ごとにサーバーの「最終更新時刻」だけを確認し、変わっていて、かつ
+  // この画面に保存待ちの変更が無いときだけ、最新の内容を取り込む。
+  useEffect(() => {
+    if (!isLoaded || !tenantId) return;
+    let busy = false;
+    const timer = setInterval(async () => {
+      if (busy || document.visibilityState !== "visible") return;
+      if (hasUnsavedChangesRef.current) return;
+      busy = true;
+      try {
+        const remoteUpdatedAt = await fetchTenantSyncState(tenantId);
+        if (!remoteUpdatedAt || remoteUpdatedAt === lastKnownUpdatedAtRef.current) return;
+        const isUnmodified = JSON.stringify(latestDataRef.current) === JSON.stringify(previousDataRef.current);
+        if (!isUnmodified) return;
+        const remoteData = await fetchDataFromSupabase(tenantId, userRole);
+        failedTableKeysRef.current = remoteData.__failedTableKeys || [];
+        const { __failedTableKeys, ...remoteDataClean } = remoteData;
+        const stillUnmodified = JSON.stringify(latestDataRef.current) === JSON.stringify(previousDataRef.current);
+        if (!stillUnmodified) return;
+        const merged = { ...latestDataRef.current, ...remoteDataClean };
+        previousDataRef.current = cloneData(merged);
+        latestDataRef.current = merged;
+        lastKnownUpdatedAtRef.current = remoteUpdatedAt;
+        setData(merged);
+      } catch (e) {
+        console.warn("最新データの確認に失敗しました:", e);
+      } finally {
+        busy = false;
+      }
+    }, 30000);
+    return () => clearInterval(timer);
   }, [isLoaded, tenantId]);
 
   // 【重要】以前はここで、アプリを開くたびに自動的に過去月の未請求分を
